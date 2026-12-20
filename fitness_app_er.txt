@@ -1,0 +1,180 @@
+1. ENTITY-RELATIONSHIP DIAGRAM
+------------------------------------------------------------------------
+
+                     +-------------------+
+                     |       users       |
+                     +-------------------+
+                     | PK id             |
+                     |    email (UQ)     |
+                     |    password_hash  |
+                     |    token_version  |
+                     |    weight_unit    |
+                     |    created_at     |
+                     +-------------------+
+                       |       |       |
+       +---------------+       |       +---------------+
+       | (1:N)                 | (1:N)                 | (1:N)
+       v                       v                       v
++---------------+      +------------------+   +-------------------+
+|   workouts    |      |      runs        |   |   body_weights    |
++---------------+      +------------------+   +-------------------+
+| PK id         |      | PK id            |   | PK id             |
+| FK user_id    |      | FK user_id       |   | FK user_id        |
+|    started_at |      |    started_at    |   |    recorded_at    |
+|    ended_at   |      |    duration_sec. |   |    weight_kg      |
+|    notes      |      |    distance_met. |   |    body_fat_pct   |
++---------------+      |    environment   |   |    notes          |
+       |               |    notes         |   +-------------------+
+       | (1:N)         +------------------+
+       |                       |
+       v                       | (1:0..1) [Optional GPS]
++------------------+           v
+|       sets       |   +------------------+
++------------------+   |    run_routes    |
+| PK id            |   +------------------+
+| FK workout_id    |   | PK,FK run_id     |
+| FK exercise_id   |   |   route_json     |
+|   set_number     |   |   encoded_polyl. |
+|   reps           |   +------------------+
+|   duration_sec.  |
+|   weight_kg      |
+|   rpe            |
++------------------+
+       ^
+       | (1:N)
++---------------+
+|   exercises   |
++---------------+
+| PK id         |
+| FK user_id*   |  <-- (0..1 owner : 0..N exercises; NULL = global)
+|    name       |
+|    muscle_grp |
+|    archived_at|
++---------------+
+
+
+2. CONVENTIONS
+------------------------------------------------------------------------
+- Target: MySQL 8.0.16+ (functional indexes, enforced CHECK constraints).
+- All DATETIME values are stored in UTC; convert to local time in the app.
+  DATETIME has no time zone and DEFAULT CURRENT_TIMESTAMP uses the session
+  time zone, so every app connection must run SET time_zone = '+00:00',
+  and user-entered times must be converted to UTC before writing.
+- All weights are stored in kilograms (*_kg). users.weight_unit is only a
+  display preference; the app converts lb <-> kg on input/output.
+- Distances in meters, durations in seconds.
+
+
+3. ENTITIES & ATTRIBUTES
+------------------------------------------------------------------------
+
+[users]
+- id               : BIGINT UNSIGNED (PK, AUTO_INCREMENT)
+- email            : VARCHAR(255) (UNIQUE, NOT NULL)
+- password_hash    : VARCHAR(255) (NOT NULL)
+- token_version    : INT UNSIGNED (NOT NULL, DEFAULT 0) -- in each JWT; bump to revoke
+- weight_unit      : ENUM('kg','lb') (NOT NULL, DEFAULT 'lb') -- display only
+- created_at       : DATETIME (NOT NULL, DEFAULT CURRENT_TIMESTAMP)
+
+[workouts] (Lifting Sessions)
+- id               : BIGINT UNSIGNED (PK)
+- user_id          : BIGINT UNSIGNED (FK -> users.id, NOT NULL, ON DELETE CASCADE)
+- started_at       : DATETIME (NOT NULL)
+- ended_at         : DATETIME (NULLABLE) -- CHECK: NULL or >= started_at
+- notes            : TEXT (NULLABLE)
+
+[exercises] (Movement Catalog)
+- id               : BIGINT UNSIGNED (PK)
+- user_id          : BIGINT UNSIGNED (FK -> users.id, NULLABLE, ON DELETE CASCADE)
+                     * NULL = built-in global exercise (seeded by init.sql)
+                     * Populated = custom exercise owned by that user
+- name             : VARCHAR(100) (NOT NULL)
+- muscle_group     : VARCHAR(50) (NULLABLE)
+- archived_at      : DATETIME (NULLABLE) -- soft delete; keeps history intact
+- UNIQUE (COALESCE(user_id, 0), name) -- global names unique too
+
+[sets] (Individual Lifting Sets)
+- id               : BIGINT UNSIGNED (PK)
+- workout_id       : BIGINT UNSIGNED (FK -> workouts.id, NOT NULL, ON DELETE CASCADE)
+- exercise_id      : BIGINT UNSIGNED (FK -> exercises.id, NOT NULL, ON DELETE RESTRICT)
+- set_number       : TINYINT UNSIGNED (NOT NULL) -- per exercise within a workout
+                     * CHECK: >= 1 (numbering starts at 1)
+- reps             : SMALLINT UNSIGNED (NULLABLE) -- CHECK: NULL or > 0
+- duration_seconds : SMALLINT UNSIGNED (NULLABLE) -- CHECK: NULL or > 0
+                     (timed holds, e.g. plank)
+                     * CHECK: reps or duration_seconds must be set
+- weight_kg        : DECIMAL(6,2) (NOT NULL, DEFAULT 0) -- 0 = bodyweight
+- rpe              : DECIMAL(3,1) (NULLABLE) -- CHECK: 1-10
+- UNIQUE (workout_id, exercise_id, set_number)
+
+[runs] (Cardio / Running Sessions)
+- id               : BIGINT UNSIGNED (PK)
+- user_id          : BIGINT UNSIGNED (FK -> users.id, NOT NULL, ON DELETE CASCADE)
+- started_at       : DATETIME (NOT NULL)
+- duration_seconds : INT UNSIGNED (NOT NULL)
+- distance_meters  : DECIMAL(10,2) (NOT NULL) -- CHECK: >= 0
+- environment      : ENUM('outdoor','indoor') (NOT NULL, DEFAULT 'outdoor')
+- notes            : TEXT (NULLABLE)
+
+[run_routes] (Optional GPS Data - Kept Separate for Performance)
+- run_id           : BIGINT UNSIGNED (PK, FK -> runs.id, ON DELETE CASCADE)
+- route_json       : JSON (NULLABLE) -- array of {lat, lon, ele, t}
+- encoded_polyline : LONGTEXT (NULLABLE) -- compact form for map previews
+                     * CHECK: at least one of the two must be set
+
+[body_weights] (Body Weight Tracking)
+- id               : BIGINT UNSIGNED (PK)
+- user_id          : BIGINT UNSIGNED (FK -> users.id, NOT NULL, ON DELETE CASCADE)
+- recorded_at      : DATETIME (NOT NULL) -- allows multiple weigh-ins per day
+- weight_kg        : DECIMAL(5,2) (NOT NULL) -- CHECK: > 0
+- body_fat_pct     : DECIMAL(4,1) (NULLABLE) -- CHECK: 0-100
+- notes            : VARCHAR(255) (NULLABLE) -- e.g. "fasted morning"
+
+
+4. RELATIONSHIPS & CARDINALITIES
+------------------------------------------------------------------------
+- users (1)      ---> (0..N) workouts     : A user logs many lifting sessions.
+- users (0..1)   ---> (0..N) exercises    : An exercise has zero owners (built-in,
+                                            user_id NULL) or one owner (custom).
+- workouts (1)   ---> (0..N) sets         : A workout contains zero or more sets
+                                            (zero while in progress, right after
+                                            "Start workout").
+- exercises (1)  ---> (0..N) sets         : An exercise is used in many sets.
+- users (1)      ---> (0..N) runs         : A user logs many runs.
+- runs (1)       ---> (0..1) run_routes   : A run may optionally have GPS data.
+- users (1)      ---> (0..N) body_weights : A user logs many weight entries.
+
+
+5. APP-ENFORCED RULES (not expressible as simple FKs)
+------------------------------------------------------------------------
+- A set may only reference an exercise where
+  exercise.user_id IS NULL OR exercise.user_id = workout.user_id.
+  Check this both when a set is created AND when a set is edited
+  (changing exercise_id): the two FKs alone allow one user's workout to
+  reference another user's custom exercise. Cover both paths with tests.
+- A workout may have zero sets while in progress. If a finished workout
+  must contain at least one set, check that when the user taps "Finish"
+  (before setting ended_at), not in the schema.
+- "Deleting" an exercise sets archived_at; hide archived exercises from
+  pickers but keep showing them in history.
+- Delete a user in this order, in one transaction (sets.exercise_id is
+  RESTRICT, and InnoDB's cascade order is not guaranteed):
+    DELETE FROM workouts WHERE user_id = ?;  -- cascades to sets
+    DELETE FROM users    WHERE id = ?;       -- cascades to the rest
+
+
+6. INDEXES
+------------------------------------------------------------------------
+- workouts(user_id, started_at DESC)            -- workout history feed
+- sets UNIQUE(workout_id, exercise_id, set_number) -- load one workout
+- sets(exercise_id)                             -- per-exercise history
+- exercises UNIQUE(COALESCE(user_id,0), name)   -- exercise picker / dedupe
+- runs(user_id, started_at DESC)                -- running history feed
+- body_weights(user_id, recorded_at DESC)       -- weight trend graph
+
+
+7. SEED DATA
+------------------------------------------------------------------------
+init.sql inserts ~40 global exercises (user_id = NULL) across chest, back,
+shoulders, legs, arms and core. It uses INSERT IGNORE, so re-running the
+script will not create duplicates.
